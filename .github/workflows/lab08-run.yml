@@ -1,0 +1,221 @@
+name: Lab 08 agriculture execution
+
+on:
+  push:
+    branches: [lab08-temp-20260915]
+
+jobs:
+  run-lab08:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install pandas numpy scikit-learn matplotlib joblib
+      - name: Download public agriculture dataset
+        run: |
+          mkdir -p data_work outputs/core outputs/depth6 figures artifacts models
+          curl -L --fail --retry 3 -o data_work/Crops_data.csv https://raw.githubusercontent.com/Kittu268/indian-crop-yield-analysis/main/Crops_data.csv
+          sha256sum data_work/Crops_data.csv | tee data_work/raw_sha256.txt
+      - name: Canonicalize and execute Lab 08
+        run: |
+          cat > run_lab08.py <<'PY'
+          import json, hashlib, subprocess, sys, time
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+
+          RAW = Path('data_work/Crops_data.csv')
+          CANON = Path('data_work/rice_canonical.csv')
+          raw = pd.read_csv(RAW)
+          expected = ['Year','State Name','Dist Name','RICE YIELD (Kg per ha)']
+          miss = [c for c in expected if c not in raw.columns]
+          if miss: raise SystemExit(f'Missing required columns: {miss}')
+          df = raw[['Year','State Name','Dist Name','RICE YIELD (Kg per ha)']].copy()
+          df['Year'] = pd.to_numeric(df['Year'], errors='raise').astype(int)
+          df['yield_t_ha'] = pd.to_numeric(df['RICE YIELD (Kg per ha)'], errors='coerce') / 1000.0
+          df = df.rename(columns={'State Name':'state','Dist Name':'district'})
+          df['state'] = df['state'].astype(str).str.strip()
+          df['district'] = df['district'].astype(str).str.strip()
+          df['season'] = 'Annual'
+          before = len(df)
+          bad_target = (~np.isfinite(df['yield_t_ha'])) | (df['yield_t_ha'] < 0) | (df['yield_t_ha'] == 0)
+          zero_removed = int((df['yield_t_ha'] == 0).sum())
+          df = df.loc[~bad_target].copy()
+          dup_key = int(df.duplicated(['state','district','season','Year']).sum())
+          if dup_key: raise SystemExit(f'Duplicate keys: {dup_key}')
+          df = df.rename(columns={'Year':'year'})
+          df['row_id'] = [f'RICE-{i:06d}' for i in range(1, len(df)+1)]
+          df = df[['row_id','crop' ,'state','district','season','year','yield_t_ha']] if 'crop' in df else df.assign(crop='Rice')[['row_id','crop','state','district','season','year','yield_t_ha']]
+          df.to_csv(CANON, index=False)
+          meta = {
+            'raw_rows': int(before), 'retained_rows': int(len(df)), 'zero_or_invalid_removed': zero_removed,
+            'years': [int(df.year.min()), int(df.year.max())], 'unique_years': int(df.year.nunique()),
+            'unique_states': int(df.state.nunique()), 'unique_districts': int(df.district.nunique()),
+            'duplicate_reg_keys': dup_key, 'target_unit':'t/ha', 'season':'Annual',
+            'source':'Kittu268/indian-crop-yield-analysis/Crops_data.csv',
+            'source_url':'https://raw.githubusercontent.com/Kittu268/indian-crop-yield-analysis/main/Crops_data.csv',
+            'source_note':'Secondary public GitHub mirror used for execution because the instructor-verified D1/D2/D5 file bytes were not provided in this chat environment. Replace with instructor-issued canonical pack before final grading.',
+            'raw_sha256': hashlib.sha256(RAW.read_bytes()).hexdigest()
+          }
+          Path('data_work/canonical_meta.json').write_text(json.dumps(meta, indent=2))
+          print(json.dumps(meta, indent=2))
+          PY
+          python run_lab08.py
+          cat > lab08.py <<'PY'
+          import argparse, hashlib, json, platform, time
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import sklearn
+          import joblib
+          import matplotlib
+          matplotlib.use('Agg')
+          import matplotlib.pyplot as plt
+          from sklearn.base import clone
+          from sklearn.compose import ColumnTransformer
+          from sklearn.pipeline import Pipeline
+          from sklearn.impute import SimpleImputer
+          from sklearn.preprocessing import OneHotEncoder, StandardScaler
+          from sklearn.dummy import DummyRegressor, DummyClassifier
+          from sklearn.tree import DecisionTreeRegressor, DecisionTreeClassifier
+          from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier
+          from sklearn.linear_model import LogisticRegression, Ridge
+          from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score, accuracy_score, precision_recall_fscore_support, ConfusionMatrixDisplay
+          from sklearn.model_selection import train_test_split
+          SEED=42
+          REG=['state','district','season','year']
+          CLS=['N','P','K','temperature','humidity','ph','rainfall']
+          def digest(path): return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+          def dump(obj,path): Path(path).write_text(json.dumps(obj,indent=2,default=str))
+          def load_data(cfg):
+            df=pd.read_csv(cfg['data']); task=cfg['task']; features=REG if task=='regression' else CLS; target='yield_t_ha' if task=='regression' else 'label'; required=features+[target,'row_id']
+            if not set(required).issubset(df): raise ValueError('Missing canonical columns: '+str(set(required)-set(df)))
+            if df.row_id.isna().any() or df.row_id.duplicated().any(): raise ValueError('row_id must be complete and unique')
+            if df[target].isna().any(): raise ValueError('Missing targets')
+            if task=='regression':
+              if cfg.get('crop')!='Rice' or cfg.get('yield_unit')!='t/ha': raise ValueError('Core requires Rice and verified t/ha units')
+              if 'crop' not in df or set(df.crop)!={'Rice'}: raise ValueError('Supply Rice-only canonical file')
+              if not np.isfinite(df[target]).all() or (df[target]<0).any(): raise ValueError('Invalid yield')
+              if not np.isfinite(df.year).all() or (df.year%1!=0).any(): raise ValueError('year must be integer')
+              if df[['state','district','season']].isna().any().any(): raise ValueError('Missing grouping identifiers')
+              if df.duplicated(REG).any(): raise ValueError('Repeated district-season-year keys require source review')
+              years=sorted(df.year.unique())
+              if len(years)<7: raise ValueError('Need at least seven years')
+              test_years,val_years=years[-2:],years[-4:-2]
+              split=np.where(df.year.isin(test_years),'test',np.where(df.year.isin(val_years),'validation','train'))
+            else: raise ValueError('Classification not used in this run')
+            df['split']=split
+            assert df.loc[df.split=='train','year'].max()<df.loc[df.split=='validation','year'].min()
+            assert df.loc[df.split=='validation','year'].max()<df.loc[df.split=='test','year'].min()
+            return df,features,target
+          def candidates(task,advanced=False):
+            pre=ColumnTransformer([('cat',OneHotEncoder(handle_unknown='ignore'),REG[:3]),('num',Pipeline([('impute',SimpleImputer(strategy='median')),('scale',StandardScaler())]),['year'])])
+            models={'median':DummyRegressor(strategy='median'),'ridge_trend':Ridge(alpha=1.0,solver='lsqr'),'tree':DecisionTreeRegressor(max_depth=6,min_samples_leaf=10,random_state=SEED),'forest':RandomForestRegressor(n_estimators=60,max_depth=12,min_samples_leaf=5,n_jobs=2,random_state=SEED)}
+            if advanced: models['forest_depth6']=RandomForestRegressor(n_estimators=60,max_depth=6,min_samples_leaf=5,n_jobs=2,random_state=SEED)
+            return {k:Pipeline([('pre',clone(pre)),('model',v)]) for k,v in models.items()}
+          def metrics(y,p):
+            return {'MAE':float(mean_absolute_error(y,p)),'RMSE':float(np.sqrt(mean_squared_error(y,p))),'R2':float(r2_score(y,p)) if len(y)>1 and np.ptp(np.asarray(y))>0 else float('nan')}
+          def plot_save(out,name,title,x,y):
+            plt.title(title); plt.xlabel(x); plt.ylabel(y); plt.tight_layout(); plt.savefig(out/'figures'/name,dpi=180); plt.close()
+          def validate(cfg,out,df,features,target):
+            tr,va=df[df.split=='train'],df[df.split=='validation']; rows=[]
+            for name,pipe in candidates('regression',cfg.get('advanced',False)).items():
+              t=time.perf_counter(); pipe.fit(tr[features],tr[target]); p=pipe.predict(va[features]); rows.append({'model':name,'seconds':time.perf_counter()-t,**metrics(va[target],p)}); joblib.dump(pipe,out/'models'/f'{name}.joblib')
+            development=df[df.split!='test']; origins=sorted(development.year.unique())[-3:]; rolling=[]
+            for origin in origins:
+              past=development[development.year<origin]; future=development[development.year==origin]
+              for name,model in candidates('regression',cfg.get('advanced',False)).items():
+                model.fit(past[features],past[target]); pred=model.predict(future[features]); rolling.append({'origin':int(origin),'model':name,'training_max_year':int(past.year.max()),'n':len(future),**metrics(future[target],pred)})
+            pd.DataFrame(rolling).to_csv(out/'artifacts'/'rolling_origins.csv',index=False)
+            result=pd.DataFrame(rows).sort_values('MAE',ascending=True,kind='stable'); result.to_csv(out/'Validation_Results.csv',index=False); chosen=result.iloc[0]['model']
+            dump({'model':chosen,'data_sha256':digest(cfg['data']),'features':features,'target':target,'task':'regression','config_sha256':hashlib.sha256(json.dumps(cfg,sort_keys=True).encode()).hexdigest(),'note':'Selected training-only pipeline; no train+validation refit'},out/'selection.json')
+            df[['row_id','split']].to_csv(out/'artifacts'/'split_manifest.csv',index=False); dump(cfg,out/'artifacts'/'config.json'); dump({'python':platform.python_version(),'sklearn':sklearn.__version__,'numpy':np.__version__,'pandas':pd.__version__,'seed':SEED},out/'artifacts'/'versions.json')
+            plt.hist(tr[target],bins=25); plot_save(out,'target.png','Training rice-yield distribution','Yield (t/ha)','Count')
+            plt.hist(tr.year,bins=len(tr.year.unique())); plot_save(out,'feature.png','Training year coverage','Harvest year','Count')
+            plt.bar(result.model,result.MAE); plt.xticks(rotation=20,ha='right'); plot_save(out,'comparison.png','Validation MAE comparison','Model','MAE (t/ha)')
+            return result
+          def test_once(cfg,out,df,features,target):
+            selection=json.loads((out/'selection.json').read_text()); assert selection['data_sha256']==digest(cfg['data']); assert selection['config_sha256']==hashlib.sha256(json.dumps(cfg,sort_keys=True).encode()).hexdigest(); old=pd.read_csv(out/'artifacts'/'split_manifest.csv',dtype={'row_id':str}); now=df[['row_id','split']].astype({'row_id':str}); pd.testing.assert_frame_equal(old,now)
+            pipe=joblib.load(out/'models'/f"{selection['model']}.joblib"); te=df[df.split=='test']; start=time.perf_counter(); pred=pipe.predict(te[features]); latency=time.perf_counter()-start
+            test_rows=[{'model':selection['model'],'batch_inference_seconds':latency,**metrics(te[target],pred)}]; baseline=joblib.load(out/'models/median.joblib'); baseline_pred=baseline.predict(te[features]); test_rows.append({'model':'median','batch_inference_seconds':None,**metrics(te[target],baseline_pred)}); pd.DataFrame(test_rows).to_csv(out/'Test_Results.csv',index=False)
+            errs=te[['row_id']+features+[target]].copy(); errs['prediction']=pred; errs['error']=np.abs(te[target].to_numpy()-pred); errs.sort_values('error',ascending=False).head(5).to_csv(out/'Error_Analysis.csv',index=False)
+            plt.scatter(te[target],pred,s=12,alpha=.65); bounds=[min(te[target].min(),pred.min()),max(te[target].max(),pred.max())]; plt.plot(bounds,bounds,'k--',label='Perfect prediction'); plt.legend(); plot_save(out,'actual_predicted.png','Locked-test rice yield','Actual (t/ha)','Predicted (t/ha)')
+            plt.scatter(pred,te[target].to_numpy()-pred,s=12,alpha=.65); plt.axhline(0,color='black'); plot_save(out,'residuals.png','Locked-test residuals','Predicted (t/ha)','Actual - predicted (t/ha)')
+            yr=[]
+            for y,g in errs.groupby('year'): yr.append({'year':int(y),'n':len(g),**metrics(g[target],g.prediction)})
+            pd.DataFrame(yr).to_csv(out/'artifacts'/'year_robustness.csv',index=False)
+            bundle={'pipeline':pipe,'features':features,'task':'regression','year_range':[int(df.year.min()),int(df.year.max())],'categories':{c:sorted(df[df.split=='train'][c].unique().tolist()) for c in REG[:3]}}; joblib.dump(bundle,out/'models/selected_bundle.joblib'); loaded=joblib.load(out/'models/selected_bundle.joblib'); np.testing.assert_array_equal(pred,loaded['pipeline'].predict(te[features])); dump({'split_disjoint':True,'reload_consistent':True,'valid_predictions':True,'data_hash_matched':True,'task':'regression','manual_failure_rows_available':5},out/'artifacts/acceptance.json')
+            return pd.DataFrame(test_rows),errs,pd.DataFrame(yr)
+          def main():
+            import argparse
+            ap=argparse.ArgumentParser(); ap.add_argument('--config'); ap.add_argument('--stage'); a=ap.parse_args(); cfg=json.loads(Path(a.config).read_text()); out=Path(cfg['output']); [p.mkdir(parents=True,exist_ok=True) for p in [out,out/'models',out/'figures',out/'artifacts']]; df,features,target=load_data(cfg)
+            if a.stage=='validate':
+              res=validate(cfg,out,df,features,target); print(res.to_string(index=False)); print('Selected:',res.iloc[0]['model'])
+            elif a.stage=='test':
+              if not (out/'TEST_LOCK').exists(): (out/'TEST_LOCK').write_text('Final evaluation started')
+              res,errs,yr=test_once(cfg,out,df,features,target); print(res.to_string(index=False)); print(yr.to_string(index=False))
+          if __name__=='__main__': main()
+          PY
+          cat > config.json <<'JSON'
+          {"task":"regression","data":"data_work/rice_canonical.csv","output":"outputs/core","crop":"Rice","yield_unit":"t/ha","advanced":false}
+          JSON
+          python lab08.py --config config.json --stage validate
+          python lab08.py --config config.json --stage test
+          cp outputs/core/Validation_Results.csv outputs/core/Test_Results.csv outputs/core/Error_Analysis.csv .
+          # Advanced bounded depth ablation: must occur after validation and before interpreting test for this branch.
+          cat > config_depth6.json <<'JSON'
+          {"task":"regression","data":"data_work/rice_canonical.csv","output":"outputs/depth6","crop":"Rice","yield_unit":"t/ha","advanced":true}
+          JSON
+          python lab08.py --config config_depth6.json --stage validate
+      - name: Build report payload and figures
+        run: |
+          cat > build_payload.py <<'PY'
+          import json, hashlib, platform
+          from pathlib import Path
+          import pandas as pd, numpy as np
+          raw = pd.read_csv('data_work/Crops_data.csv')
+          canon = pd.read_csv('data_work/rice_canonical.csv')
+          meta = json.loads(Path('data_work/canonical_meta.json').read_text())
+          val = pd.read_csv('outputs/core/Validation_Results.csv')
+          test = pd.read_csv('outputs/core/Test_Results.csv')
+          err = pd.read_csv('outputs/core/Error_Analysis.csv')
+          rolling = pd.read_csv('outputs/core/artifacts/rolling_origins.csv')
+          yearly = pd.read_csv('outputs/core/artifacts/year_robustness.csv')
+          depth = pd.read_csv('outputs/depth6/Validation_Results.csv')
+          train=canon[canon.year < sorted(canon.year.unique())[-4]]
+          valset=canon[canon.year.isin(sorted(canon.year.unique())[-4:-2])]
+          testset=canon[canon.year.isin(sorted(canon.year.unique())[-2:])]
+          payload={
+            'metadata':meta,
+            'dataset':{'raw_columns':int(raw.shape[1]),'raw_rows':int(raw.shape[0]),'retained_rows':int(len(canon)),'years':sorted(map(int,canon.year.unique())), 'states':int(canon.state.nunique()),'districts':int(canon.district.nunique()),'target_mean':float(canon.yield_t_ha.mean()),'target_median':float(canon.yield_t_ha.median()),'target_std':float(canon.yield_t_ha.std()),'target_min':float(canon.yield_t_ha.min()),'target_max':float(canon.yield_t_ha.max()),'missing_target':int(canon.yield_t_ha.isna().sum())},
+            'splits':{'train':{'years':sorted(map(int,train.year.unique())),'rows':int(len(train)),'districts':int(train.district.nunique())},'validation':{'years':sorted(map(int,valset.year.unique())),'rows':int(len(valset)),'districts':int(valset.district.nunique())},'test':{'years':sorted(map(int,testset.year.unique())),'rows':int(len(testset)),'districts':int(testset.district.nunique())}},
+            'validation':val.to_dict(orient='records'),'test':test.to_dict(orient='records'),'errors':err.to_dict(orient='records'),'rolling':rolling.to_dict(orient='records'),'yearly':yearly.to_dict(orient='records'),'depth_ablation':depth.to_dict(orient='records'),
+            'versions':json.loads(Path('outputs/core/artifacts/versions.json').read_text()),'acceptance':json.loads(Path('outputs/core/artifacts/acceptance.json').read_text()),'raw_sha256':hashlib.sha256(Path('data_work/Crops_data.csv').read_bytes()).hexdigest(),
+            'source_caveat':'Execution uses a secondary public GitHub mirror of ICRISAT-style district crop data. The QP/manual requires an instructor-verified canonical source before grading; absolute metrics must be re-verified on that file if it differs.'
+          }
+          Path('report_payload.json').write_text(json.dumps(payload,indent=2,default=str))
+          print(json.dumps(payload['splits'],indent=2)); print(val.to_string(index=False)); print(test.to_string(index=False)); print(err.to_string(index=False)); print(yearly.to_string(index=False))
+          PY
+          python build_payload.py
+          cp -r outputs/core figures artifacts models . 2>/dev/null || true
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab08-agriculture-results
+          path: |
+            data_work/rice_canonical.csv
+            data_work/canonical_meta.json
+            data_work/raw_sha256.txt
+            outputs/core/**
+            outputs/depth6/**
+            report_payload.json
+            Validation_Results.csv
+            Test_Results.csv
+            Error_Analysis.csv
+            lab08.py
+            config.json
+            config_depth6.json
+          if-no-files-found: error
